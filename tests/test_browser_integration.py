@@ -35,6 +35,13 @@ def local_site():
                 return
             if self.path == "/robots.txt":
                 content = b"User-agent: *\nAllow: /\n"
+            elif self.path == "/delayed":
+                content = b"""<!doctype html><html><head><title>Delayed results</title></head>
+                <body><main id="root">Loading...</main><aside>Unrelated navigation</aside>
+                <script>setTimeout(() => {
+                    document.querySelector('#root').innerHTML =
+                        '<article id="result">The delayed result is 93 units.</article>';
+                }, 1400);</script></body></html>"""
             elif self.path == "/error":
                 content = b"<html><title>404 Not Found</title><body>Page not found</body></html>"
             else:
@@ -145,5 +152,19 @@ async def test_browser_redirect_provenance(local_site, browser_environment):
         assert document.final_url == base + "/article"
         assert document.status_code == 200
         assert "42 units" in document.content
+    finally:
+        await reader.close()
+
+
+async def test_delayed_selector_extracts_only_rendered_subtree(local_site, browser_environment):
+    base, _ = local_site
+    reader = LayeredReader(
+        HTTPReader(allow_private_urls=True), Crawl4AIReader(allow_private_urls=True)
+    )
+    try:
+        document = await reader.read(base + "/delayed", selector="#result")
+        assert "93 units" in document.content
+        assert "Unrelated navigation" not in document.content
+        assert document.method == "crawl4ai+chromium"
     finally:
         await reader.close()

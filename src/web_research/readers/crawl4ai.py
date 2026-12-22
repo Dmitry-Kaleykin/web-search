@@ -29,7 +29,9 @@ from .actions import (
 )
 from .base import cap_content
 from .http import ReaderError
-from .quality import assess_html_quality, page_diagnostics
+from .quality import assess_html_quality, has_meaningful_text, page_diagnostics
+from .selection import compile_selector, select_html
+from .settling import settle_content
 
 LOGGER = logging.getLogger(__name__)
 
@@ -225,7 +227,10 @@ class Crawl4AIReader:
         query: str | None = None,
         visual: bool = False,
         actions: list[dict] | None = None,
+        selector: str | None = None,
     ) -> Document:
+        if selector is not None:
+            compile_selector(selector)
         await validate_public_url(
             url,
             allow_private=self.allow_private_urls,
@@ -233,7 +238,9 @@ class Crawl4AIReader:
         )
         crawler, run_config = await self._ensure_crawler()
         script_plan, page_plan = plan_actions(actions or [])
-        run = ActionRun(plan=page_plan)
+        run = ActionRun(
+            plan=page_plan, extraction_selector=selector, script_actions=bool(script_plan)
+        )
         # Query selection belongs at the output window, after the complete extraction has
         # been snapshotted. BM25 filtering here permanently removed context from pagination.
         effective_config = run_config
@@ -275,7 +282,11 @@ class Crawl4AIReader:
             allow_private=self.allow_private_urls,
             allow_proxy_fake_ips=self.allow_proxy_fake_ips,
         )
-        if not markdown.strip() and not (visual and getattr(result, "screenshot", None)):
+        if (
+            selector is None
+            and not markdown.strip()
+            and not (visual and getattr(result, "screenshot", None))
+        ):
             raise ReaderError(f"Crawl4AI produced no Markdown for {url}")
         title = str((result.metadata or {}).get("title") or _title_from_url(final_url))
         warnings = ["browser_escalation"]
@@ -289,7 +300,7 @@ class Crawl4AIReader:
             )
         warnings.extend(f"challenge_frame:{frame}" for frame in run.challenge_frames)
         warnings.extend(action_warnings)
-        if content_filtered:
+        if content_filtered and selector is None:
             warnings.append("browser_content_filtered")
         if recovered_structural_warning:
             warnings.append(f"crawl4ai_false_positive:{recovered_structural_warning}")
@@ -307,8 +318,16 @@ class Crawl4AIReader:
         warnings.extend(
             f"browser_output_incomplete:{reason}" for reason in assessment.browser_reasons
         )
+        method = "crawl4ai+chromium"
+        links = _result_links(result.links)
+        if selector is not None:
+            selection = select_html(str(getattr(result, "html", "") or ""), final_url, selector)
+            markdown = selection.content
+            links = selection.links[:500]
+            if not selection.matched or not has_meaningful_text(markdown):
+                warnings.append("browser_output_incomplete:selector_empty")
         markdown, markdown_truncated = cap_content(
-            markdown.strip(), self.max_content_chars, method="crawl4ai+chromium"
+            markdown.strip(), self.max_content_chars, method=method
         )
         if markdown_truncated:
             warnings.append(markdown_truncated)
@@ -325,7 +344,7 @@ class Crawl4AIReader:
             content_type="text/html",
             status_code=status_code,
             warnings=warnings,
-            links=_result_links(result.links),
+            links=links,
             available_actions=discover_actions(str(getattr(result, "html", "") or "")),
             attribution=attribution_from_html(str(getattr(result, "html", "") or ""), final_url),
         )
@@ -415,6 +434,14 @@ class Crawl4AIReader:
             # worth knowing about even when the page decided to answer anyway. The widget's own
             # document is attached after the load event, so an empty list costs a short wait.
             await wait_for_challenge_frame(page, run, FRAME_DISCOVERY_WAIT_MS)
+            # Do not postpone requested interactions or double-wait a challenge that stayed up.
+            if not run.plan and not run.script_actions and run.challenge_cleared is not False:
+                settled = await settle_content(page, selector=run.extraction_selector)
+                if settled is not None:
+                    elapsed, ready = settled
+                    run.warnings.append(f"content_settle_waited:{elapsed}")
+                    if not ready:
+                        run.warnings.append("content_settle_timeout")
             arrived = str(page.url)
             if run.plan:
                 await run_page_actions(page, run)

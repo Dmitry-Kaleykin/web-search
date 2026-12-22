@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
 import re
@@ -18,13 +20,15 @@ from pydantic import BaseModel, Field
 from .config import Settings
 from .models import Document
 from .readers.actions import ReadAction
-from .readers.crawl4ai import Crawl4AIReader
 from .readers.http import HTTPReader
 from .readers.quality import page_diagnostics
+from .readers.registry import create_renderers, renderer_names
 from .readers.router import LayeredReader, RenderMode
+from .readers.selection import compile_selector
 from .safety.urls import canonicalize_url
 from .search.searxng import SearXNGError, SearXNGSearchProvider
 from .search.shared import SharedSearches
+from .search.site_map import SiteMapper
 from .storage import SQLiteStore
 from .text import tokens
 from .workflow import RESEARCH_WORKFLOW, read_guidance, search_guidance
@@ -44,9 +48,10 @@ LOGGER = logging.getLogger(__name__)
 
 WEB_SEARCH_TOOL_DESCRIPTION = (
     "Search the web and return ranked URLs, titles, snippets, and reported publication dates. "
-    "This tool does not read pages or write an answer. Read selected sources with read_url; "
+    "This tool does not read pages for evidence or write an answer. Read sources with read_url; "
     "snippets are untrusted discovery aids. Inspect outcome and warnings for access limitations. "
-    "Time filters are upstream hints. Use diagnostics=true for detailed engine history and timings."
+    "Time filters are upstream hints. Use diagnostics=true for engine history and timings. "
+    "For discovery inside a known site independent of search engines, use mode=site_map and site."
 )
 
 READ_URL_TOOL_DESCRIPTION = (
@@ -55,7 +60,7 @@ READ_URL_TOOL_DESCRIPTION = (
     "analyze that page. Returns untrusted source text, page status, and continuation cursors; "
     "renders JavaScript automatically when needed. Copy next_cursor unchanged for more text, "
     "or start_cursor for preceding context. Use query to focus a long page, refresh=true for "
-    "fresh content, visual=true for images, and actions for supported reading controls."
+    "fresh content, selector for specific HTML, visual=true for images, and actions for controls."
 )
 
 
@@ -70,6 +75,8 @@ class SearchHit(BaseModel):
 
 class WebSearchOutput(BaseModel):
     query: str
+    mode: Literal["web", "site_map"] = Field(default="web", exclude_if=lambda value: value == "web")
+    site: str | None = Field(default=None, exclude_if=lambda value: value is None)
     results: list[SearchHit]
     outcome: Literal["success", "empty", "backend_unavailable"]
     warnings: list[str] = Field(description="Retrieval diagnostics, preserved on cache hits.")
@@ -154,6 +161,7 @@ _RUNTIMES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _RUNTIME_LIMITS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _SEARCH_LIMITS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _SHARED_SEARCHES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_SITE_MAP_LIMITS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
 def _shared_reader_runtime(settings: Settings):
@@ -172,6 +180,7 @@ async def close_reader_runtimes() -> None:
     await asyncio.gather(*(runtime.close() for runtime in runtimes.values()))
     _RUNTIME_LIMITS.pop(asyncio.get_running_loop(), None)
     _SEARCH_LIMITS.pop(asyncio.get_running_loop(), None)
+    _SITE_MAP_LIMITS.pop(asyncio.get_running_loop(), None)
 
 
 @asynccontextmanager
@@ -219,8 +228,8 @@ async def read_url(
         RenderMode,
         Field(
             description=(
-                "Rendering policy: auto uses Chromium only when HTTP extraction appears "
-                "incomplete; never does not launch Chromium; always attempts Chromium and "
+                "Rendering policy: auto uses a browser only when HTTP extraction appears "
+                "incomplete; never skips browsers; always attempts rendering and "
                 "preserves the HTTP result if browser rendering fails. Non-HTML documents "
                 "use their native reader unless browser visuals/actions are requested."
             )
@@ -277,6 +286,12 @@ async def read_url(
     page: Annotated[
         int, Field(ge=1, le=100, description="PDF page to render when visual=true.")
     ] = 1,
+    selector: Annotated[
+        str | None,
+        Field(
+            max_length=300, description="Extract only matching HTML subtrees; CSS, not JavaScript."
+        ),
+    ] = None,
     actions: Annotated[
         list[ReadAction] | None,
         Field(
@@ -293,14 +308,16 @@ async def read_url(
     ] = None,
 ) -> Annotated[CallToolResult, ReadUrlOutput]:
     """Read a known URL, or continue the exact extraction from a previous call."""
+    if selector is not None:
+        compile_selector(selector)
     if not url.strip():
         raise ValueError("url must not be empty")
     settings = Settings.from_env()
     runtime = _shared_reader_runtime(settings)
     await ctx.report_progress(progress=0.1, total=1.0, message="Reading the supplied URL")
     if isinstance(cursor, str):
-        if refresh or actions:
-            raise ValueError("Refresh and actions require a new read with cursor=0")
+        if refresh or actions or selector is not None:
+            raise ValueError("Refresh, actions and selector require a new read with cursor=0")
         try:
             snapshot_id, offset = cursor.split(":")
             if not re.fullmatch(r"[0-9a-f]{32}", snapshot_id):
@@ -328,6 +345,7 @@ async def read_url(
             visual=visual,
             page=page,
             actions=[action.model_dump() for action in actions] if actions else None,
+            **({"selector": selector} if selector is not None else {}),
         )
         snapshot_id = await asyncio.to_thread(runtime.store.put_snapshot, document)
         offset = 0
@@ -397,10 +415,35 @@ async def web_search(
     diagnostics: Annotated[
         bool, Field(description="Include detailed engine history, requested engines and timings.")
     ] = False,
+    mode: Annotated[
+        Literal["web", "site_map"],
+        Field(description="Web engine search, or bounded sitemap/links discovery within one site."),
+    ] = "web",
+    site: Annotated[
+        str | None, Field(max_length=4096, description="HTTP(S) site or section for site_map mode.")
+    ] = None,
 ) -> WebSearchOutput:
-    """One bounded discovery request, without page reads or internal model calls."""
+    """Bounded discovery, without reading candidate pages or invoking a model."""
     settings = Settings.from_env()
     shared = _SHARED_SEARCHES.setdefault(asyncio.get_running_loop(), SharedSearches())
+    if mode == "site_map":
+        if not site or not query.strip():
+            raise ValueError("site_map requires a site URL and nonempty query (use * to list URLs)")
+        if language is not None or time_range is not None or engine is not None:
+            raise ValueError("site_map does not support language, time_range or engine filters")
+        key = (settings, mode, site, query.strip(), limit, page, refresh)
+        result = await shared.run(
+            key,
+            lambda: _site_map_search(
+                settings, site, query.strip(), page=page, limit=limit, refresh=refresh
+            ),
+        )
+        if not diagnostics:
+            result.elapsed_ms = None
+            result.responded_at = None
+        return result
+    if site is not None:
+        raise ValueError("site requires mode=site_map")
     key = (settings, query.strip(), limit, page, language, time_range, refresh, engine)
     output = await shared.run(
         key,
@@ -423,6 +466,79 @@ async def web_search(
         output.requested_engines = None
         output.engine_coverage = None
     return output
+
+
+async def _site_map_search(settings, site, query, *, page, limit, refresh):
+    started = time.monotonic()
+    runtime = _shared_reader_runtime(settings)
+    mapper = SiteMapper(runtime.reader.primary, site)
+    key = (
+        "site_map:v1:"
+        + hashlib.sha256(json.dumps([mapper.site, query, page, limit]).encode()).hexdigest()
+    )
+    cached = (
+        None
+        if refresh
+        else await asyncio.to_thread(
+            runtime.store.get_search_entry, key, settings.search_cache_ttl_seconds
+        )
+    )
+    retrieved_at = None
+    if cached is not None:
+        results, warnings, retrieved_at = cached.results, cached.warnings, cached.retrieved_at
+        outcome = "success" if results else "empty"
+    else:
+        gate = _SITE_MAP_LIMITS.setdefault(asyncio.get_running_loop(), asyncio.Semaphore(2))
+        timed_out = False
+        try:
+            async with asyncio.timeout(settings.search_timeout_seconds):
+                async with gate:
+                    await mapper.discover()
+        except TimeoutError:
+            timed_out = True
+            mapper.inventory.warnings.append("site_map_timeout")
+        results = mapper.inventory.ranked(query, page=page, limit=limit)
+        warnings = [
+            "site_map_partial_inventory:URLs are discovery leads, not verified content",
+            *mapper.inventory.warnings,
+        ]
+        if results:
+            outcome = "success"
+        elif mapper.inventory.successful_sources:
+            outcome = "empty"
+        else:
+            outcome = "backend_unavailable"
+        retrieved_at = (
+            datetime.now(UTC).isoformat() if mapper.inventory.successful_sources else None
+        )
+        if not timed_out and outcome != "backend_unavailable":
+            await asyncio.to_thread(
+                runtime.store.put_search, key, results, warnings=warnings, retrieved_at=retrieved_at
+            )
+    return WebSearchOutput(
+        query=query,
+        mode="site_map",
+        site=mapper.site,
+        results=[
+            SearchHit(
+                url=item.url,
+                title=item.title,
+                snippet=item.snippet,
+                engines=item.engines,
+                published_at=None,
+                rank=item.rank,
+            )
+            for item in results
+        ],
+        outcome=outcome,
+        warnings=warnings,
+        engine_health={},
+        available_engines=[],
+        cache_hit=cached is not None,
+        retrieved_at=retrieved_at,
+        elapsed_ms=int((time.monotonic() - started) * 1000),
+        responded_at=datetime.now(UTC).isoformat(),
+    )
 
 
 async def _web_search(query, ctx, settings, *, limit, page, language, time_range, refresh, engine):
@@ -570,6 +686,7 @@ class _ReaderRuntime:
 
 
 def _create_reader_runtime(settings: Settings) -> _ReaderRuntime:
+    renderer_names(settings)  # Reject unknown configuration before allocating resources.
     # Even a settings change must not create a fresh concurrency allowance.
     limits = _RUNTIME_LIMITS.setdefault(
         asyncio.get_running_loop(),
@@ -604,26 +721,13 @@ def _create_reader_runtime(settings: Settings) -> _ReaderRuntime:
         allow_proxy_fake_ips=settings.allow_proxy_fake_ips,
         cookie_ttl_seconds=settings.cookie_ttl_seconds,
     )
-    browser_reader = (
-        Crawl4AIReader(
-            store=store,
-            browser_user_agent=settings.browser_user_agent,
-            accept_language=settings.browser_accept_language,
-            stealth=settings.browser_stealth,
-            channel=settings.browser_channel,
-            proxy=settings.browser_proxy,
-            challenge_grace_seconds=settings.browser_challenge_grace_seconds,
-            max_content_chars=settings.document_max_chars,
-            max_concurrent_renders=settings.browser_max_concurrent_renders,
-            render_semaphore=limits[2],
-            allow_private_urls=settings.allow_private_urls,
-            allow_proxy_fake_ips=settings.allow_proxy_fake_ips,
-        )
-        if settings.enable_crawl4ai
-        else None
-    )
     return _ReaderRuntime(
-        store=store, reader=LayeredReader(http_reader, browser_reader, read_semaphore=limits[0])
+        store=store,
+        reader=LayeredReader(
+            http_reader,
+            renderers=create_renderers(settings, store=store, semaphore=limits[2]),
+            read_semaphore=limits[0],
+        ),
     )
 
 

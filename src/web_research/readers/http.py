@@ -4,6 +4,7 @@ import asyncio
 import importlib.util
 import ipaddress
 import json
+from collections.abc import Callable
 from urllib.parse import urlsplit
 
 from ..dates import attribution_from_html, published_at_from_html
@@ -19,6 +20,7 @@ from ..storage import SQLiteStore
 from ..text import absolute_html_links, extract_html_fallback
 from .base import cap_content
 from .quality import assess_html_quality, cacheable_document, has_meaningful_text
+from .selection import compile_selector, select_html
 
 
 class ReaderError(RuntimeError):
@@ -59,6 +61,7 @@ class HTTPReader:
         except ImportError as exc:  # pragma: no cover
             raise RuntimeError("httpx is required; install the project dependencies") from exc
         self.store = store
+        self.user_agent = user_agent
         self.cache_ttl_seconds = cache_ttl_seconds
         self.max_response_bytes = max_response_bytes
         self.max_content_chars = max_content_chars
@@ -100,11 +103,19 @@ class HTTPReader:
         await self._client.aclose()
 
     async def read(
-        self, url: str, *, max_age_seconds: int | None = None, visual: bool = False, page: int = 1
+        self,
+        url: str,
+        *,
+        max_age_seconds: int | None = None,
+        visual: bool = False,
+        page: int = 1,
+        selector: str | None = None,
     ) -> Document:
+        if selector is not None:
+            compile_selector(selector)
         # Bypass older HTML-only extraction and challenge-cache variants.
         canonical = "http:v3:" + canonicalize_url(url)
-        if self.store and max_age_seconds != 0 and not visual:
+        if self.store and max_age_seconds != 0 and not visual and selector is None:
             cached = await asyncio.to_thread(
                 self.store.get_document,
                 canonical,
@@ -114,43 +125,7 @@ class HTTPReader:
                 cached.warnings = [*cached.warnings, "cache_hit"]
                 return cached
 
-        current = url
-        response = None
-        for _ in range(self.max_redirects + 1):
-            try:
-                validated = await validate_public_url(
-                    current,
-                    allow_private=self.allow_private_urls,
-                    allow_proxy_fake_ips=self.allow_proxy_fake_ips,
-                )
-            except UnsafeUrlError as exc:
-                raise ReaderError(str(exc)) from exc
-            try:
-                response = await self._bounded_get(
-                    current,
-                    proxy_fake_dns=any(
-                        is_proxy_fake_ip(ipaddress.ip_address(value))
-                        for value in validated.addresses
-                    ),
-                )
-            except Exception as exc:
-                if isinstance(exc, ReaderError):
-                    raise
-                raise ReaderError(f"Fetch failed for {current}: {exc}") from exc
-            if response.status_code in {301, 302, 303, 307, 308}:
-                location = response.headers.get("location")
-                if not location:
-                    raise ReaderError("Redirect response has no Location header")
-                current = resolve_redirect(current, location)
-                continue
-            break
-        else:  # pragma: no cover - loop always exits through range exhaustion branch
-            raise ReaderError("Too many redirects")
-
-        if response is None:
-            raise ReaderError("No response received")
-        if response.status_code in {301, 302, 303, 307, 308}:
-            raise ReaderError("Too many redirects")
+        current, response = await self.fetch_response(url)
         content_type = response.headers.get("content-type", "").split(";", 1)[0].lower()
         # The native broker reports the header names it removed. A page that returns an empty
         # shell because a session cookie never arrived is otherwise indistinguishable from a
@@ -164,6 +139,8 @@ class HTTPReader:
         )
         if response.status_code >= 400 and not html_response:
             raise ReaderError(f"HTTP {response.status_code} for {current}")
+        if selector is not None and not html_response:
+            raise UnsupportedContentError("CSS selector extraction requires HTML")
         is_pdf = content_type == "application/pdf" or response.content.startswith(b"%PDF-")
         if is_pdf or content_type in {"image/png", "image/jpeg", "image/webp"}:
             from .documents import extract_binary
@@ -257,13 +234,17 @@ class HTTPReader:
         html_text = decoded_text
         fallback_title, fallback_content, links = extract_html_fallback(html_text, current)
         published_at, published_at_source = published_at_from_html(html_text)
-        content, method, warnings = _extract_main_content(html_text, current, fallback_content)
+        if selector is None:
+            content, method, warnings = _extract_main_content(html_text, current, fallback_content)
+        else:
+            content, method, warnings = fallback_content, "http+selector", []
         warnings = [*policy_warnings, *warnings]
         if decoding_warning:
             warnings.append(decoding_warning)
-        content, truncated = cap_content(content, self.max_content_chars, method=method)
-        if truncated:
-            warnings.append(truncated)
+        if selector is None:
+            content, truncated = cap_content(content, self.max_content_chars, method=method)
+            if truncated:
+                warnings.append(truncated)
         title = fallback_title or _title_from_url(current)
         if response.headers.get("cf-mitigated", "").lower() == "challenge":
             warnings.extend(
@@ -296,9 +277,63 @@ class HTTPReader:
             links=links[:500],
             attribution=attribution_from_html(html_text, current),
         )
-        if self.store and cacheable_document(document):
+        if selector is not None:
+            selected = select_html(html_text, current, selector)
+            document.content, capped = cap_content(
+                selected.content, self.max_content_chars, method="http+selector"
+            )
+            document.method = "http+selector"
+            document.links = selected.links[:500]
+            if capped:
+                document.warnings.append(capped)
+            if not selected.matched or not has_meaningful_text(selected.content):
+                document.warnings.append("browser_recommended:selector_empty")
+        if self.store and selector is None and cacheable_document(document):
             await asyncio.to_thread(self.store.put_document, canonical, document)
         return document
+
+    async def fetch_response(self, url: str, *, allowed_url: Callable[[str], bool] | None = None):
+        """Fetch bounded bytes using the same safety checks, including each redirect hop."""
+        current = url
+        response = None
+        for _ in range(self.max_redirects + 1):
+            if allowed_url is not None and not allowed_url(current):
+                raise ReaderError("URL outside discovery scope")
+            try:
+                validated = await validate_public_url(
+                    current,
+                    allow_private=self.allow_private_urls,
+                    allow_proxy_fake_ips=self.allow_proxy_fake_ips,
+                )
+            except UnsafeUrlError as exc:
+                raise ReaderError(str(exc)) from exc
+            try:
+                response = await self._bounded_get(
+                    current,
+                    proxy_fake_dns=any(
+                        is_proxy_fake_ip(ipaddress.ip_address(value))
+                        for value in validated.addresses
+                    ),
+                )
+            except Exception as exc:
+                if isinstance(exc, ReaderError):
+                    raise
+                raise ReaderError(f"Fetch failed for {current}: {exc}") from exc
+            if response.status_code in {301, 302, 303, 307, 308}:
+                location = response.headers.get("location")
+                if not location:
+                    raise ReaderError("Redirect response has no Location header")
+                current = resolve_redirect(current, location)
+                continue
+            break
+        else:  # pragma: no cover - loop always exits through range exhaustion branch
+            raise ReaderError("Too many redirects")
+
+        if response is None:
+            raise ReaderError("No response received")
+        if response.status_code in {301, 302, 303, 307, 308}:
+            raise ReaderError("Too many redirects")
+        return current, response
 
     async def _bounded_get(self, url: str, *, proxy_fake_dns: bool = False):
         from ..isolation.transport import MAX_BROKER_RESPONSE_BYTES, BrokerFailure

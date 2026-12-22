@@ -47,7 +47,8 @@ request time. Cache lookup precedes the dispatch gate; valid hits return without
 query or reading the backend inventory. Fresh dispatches remain serialized and reload persisted
 health/inventory after waiting; the provider rechecks the cache under the gate. It has no internal
 retry or diversity-widening loop and uses an explicit general-web
-engine pool. It returns cached results or performs one request, without diversity widening or page reads.
+engine pool. The explicit site_map mode instead performs bounded same-origin metadata and
+seed-page discovery through the HTTP reader; it neither queries SearXNG nor crawls candidates. It returns cached results or performs one request, without diversity widening or page reads.
 The caller may choose one engine from that pool with `engine`. The selection is part of
 cache identity; selection cannot bypass cooldowns or introduce unconfigured engines.
 Identical concurrent calls share one operation, including refreshes. Cancellation of the last waiter
@@ -61,6 +62,9 @@ limited retrieval conditions. Legacy cache rows explicitly report missing proven
 visual output, and snapshot pagination. Optional query-focused extraction chooses a content window;
 it does not score evidence or claim that the page answers the question. Publication dates and page
 status remain metadata for the calling model to inspect.
+A CSS selector selects HTML subtrees before snapshotting. An ordered capability-aware rendering
+chain is registered at runtime construction; backend order is included in cache identity.
+See [reader extensions](docs/reader-extensions.md).
 The doctor performs a cache-bypassing public documentation read through this same reader stack,
 in addition to checking search and installed components. HTTP extraction resolves links against
 the final page URL and HTML base before converting to Markdown.

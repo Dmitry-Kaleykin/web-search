@@ -124,6 +124,19 @@ class Crawl4AIReaderTests(unittest.IsolatedAsyncioTestCase):
         crawler, config = await reader._ensure_crawler()
         self.assertIs(crawler.arun.call_args.kwargs["config"], config)
 
+    async def test_selector_uses_rendered_html_not_full_markdown(self):
+        reader = await self.reader_for(
+            crawl_result(
+                html='<html><body><main>Entire page</main><aside id="note">Rendered note</aside>'
+                "</body></html>"
+            )
+        )
+        document = await reader.read("http://127.0.0.1/product", selector="#note")
+        self.assertEqual(document.content, "Rendered note")
+        self.assertNotIn("Entire page", document.content)
+        missing = await reader.read("http://127.0.0.1/product", selector="#missing")
+        self.assertIn("browser_output_incomplete:selector_empty", missing.warnings)
+
     async def test_redirect_reports_final_url_and_response_status(self):
         reader = await self.reader_for(
             crawl_result(

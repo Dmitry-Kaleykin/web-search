@@ -177,6 +177,8 @@ class ActionRun:
     """
 
     plan: list[ReadAction] = field(default_factory=list)
+    extraction_selector: str | None = None
+    script_actions: bool = False
     warnings: list[str] = field(default_factory=list)
     failures: list[str] = field(default_factory=list)
     navigated_to: str | None = None

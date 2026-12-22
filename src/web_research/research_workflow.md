@@ -20,6 +20,10 @@ search-engine observations would help.
 
 When results are weak, change approach for a specific reason: disambiguate, target a site, switch
 language, follow a source link, or select a useful alternative from available_engines with engine.
+If a suitable domain or documentation section is known, use web_search(mode="site_map", site=URL)
+with a focused query to discover URLs independently of search engines. Site-map matches are
+partial URL/name matches, not evidence; read selected candidates. Use read_url(selector=CSS) for
+a specific HTML subtree if ordinary extraction omits it.
 Avoid identical retries against blocked engines. Empty results and inaccessible pages do not
 establish absence. Continue while a concrete accessible lead could materially change the answer.
 A directly applicable authoritative passage can settle a simple fact. Page counts, source counts,

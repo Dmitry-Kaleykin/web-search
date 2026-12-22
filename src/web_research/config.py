@@ -73,6 +73,7 @@ class Settings:
     # visitor days later. 0 refuses cookies outright.
     cookie_ttl_seconds: int = 900
     enable_crawl4ai: bool = True
+    render_backends: str = "chromium"
     read_url_max_chars: int = 60_000
     read_url_max_links: int = 100
     search_timeout_seconds: float = 30.0
@@ -122,6 +123,7 @@ class Settings:
             ),
             cookie_ttl_seconds=_int_env(environment, "WEB_SEARCH_COOKIE_TTL_SECONDS", 900),
             enable_crawl4ai=_bool_env(environment, "WEB_SEARCH_ENABLE_CRAWL4AI", True),
+            render_backends=_string_env(environment, "WEB_SEARCH_RENDER_BACKENDS", "chromium"),
             read_url_max_chars=max(
                 1, _int_env(environment, "WEB_SEARCH_READ_URL_MAX_CHARS", 60_000)
             ),

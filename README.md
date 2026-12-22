@@ -109,7 +109,8 @@ Existing process environment variables override `.env`. Neither a model ID nor A
 | `WEB_SEARCH_SEARCH_HEALTHY_ENGINES` | See example | Explicit general-web engine pool; cooled engines are excluded |
 | `WEB_SEARCH_SEARCH_CACHE_TTL_SECONDS` | `900` | Search cache lifetime |
 | `WEB_SEARCH_DOCUMENT_CACHE_TTL_SECONDS` | `21600` | Document cache lifetime |
-| `WEB_SEARCH_ENABLE_CRAWL4AI` | `true` | Automatic browser fallback for page reading |
+| `WEB_SEARCH_ENABLE_CRAWL4AI` | `true` | Enable the Chromium renderer |
+| `WEB_SEARCH_RENDER_BACKENDS` | `chromium` | Ordered allowlisted renderers; currently only Chromium |
 | `WEB_SEARCH_READ_URL_MAX_CHARS` | `60000` | Maximum inline text per read |
 | `WEB_SEARCH_READ_URL_MAX_LINKS` | `100` | Maximum links when requested |
 | `WEB_SEARCH_BROWSER_MAX_CONCURRENT_RENDERS` | `2` | Shared browser-render ceiling |
@@ -168,9 +169,9 @@ with installed adapters; no sampling back-channel is used.
 
 ```text
 web_search(query, limit=10, page=1, language=null, time_range=null, refresh=false,
-           engine=null, diagnostics=false)
+           engine=null, diagnostics=false, mode="web", site=null)
 read_url(url, query=null, render="auto", cursor=0, max_chars=4000,
-         include_links=false, refresh=false, visual=false, page=1, actions=null)
+         include_links=false, refresh=false, visual=false, page=1, selector=null, actions=null)
 ```
 
 Example sequence, chosen by the calling model:
@@ -218,6 +219,24 @@ Cancellation propagates when the last shared waiter leaves and releases the disp
 See [search availability](docs/search-availability.md) for recovery, engine inventory checks,
 backend version pinning, and the reserve-engine assessment.
 
+### Discovery within a known site
+
+If search engines return weak results or are temporarily unavailable, use the same tool in
+site-map mode:
+
+```json
+{"query":"request interception","mode":"site_map","site":"https://example.com/docs","limit":10}
+```
+
+This searches URL paths and discovered link labels, **not page content**. It discovers URLs from
+the supplied page/homepage, robots.txt declarations, nested sitemap indexes (including gzip),
+and llms.txt. Scope is the same origin and, for returned URLs, the specified path section.
+Use query="*" to list the discovered URLs. Read promising results with read_url.
+The inventory is bounded and not exhaustive (see warnings). The result's engines field
+identifies discovery sources (site_links, sitemap, llms_txt), not search engines; engine health
+and available engines are empty. No SearXNG request is made. Language, time_range and engine
+filters are not supported in this mode. Search cache, refresh and pagination are supported.
+
 ## Reading pages and documents
 
 Use `read_url` when the URL is already known. Its `auto` rendering mode uses the shared HTTP,
@@ -233,6 +252,21 @@ or `start_cursor` to read the same snapshot from the beginning after a focused w
 Browser reads retain raw Markdown rather than permanently deleting sections with pruning/BM25
 filters. Plain text, Markdown, CSV and XML/feed documents preserve their text and whitespace.
 Use a smaller `max_chars` with `include_links=false` for batched or fan-out calls.
+
+For explicit HTML extraction, supply a CSS selector (up to 300 characters). For example:
+
+```json
+{"url":"https://example.com/docs","selector":"main article","render":"auto"}
+```
+
+Only matching subtrees are returned, without main-content pruning. It works for ordinary HTTP
+HTML and rendered HTML. Links, when requested, are scoped to matching elements; an empty selection
+can trigger rendering and is reported as incomplete if still empty. Selection is a distinct
+cache variant and continuation uses the same immutable selected snapshot. Omit the selector on
+continuation calls. The selector is CSS, not JavaScript; unsupported syntax is rejected.
+
+See [reader extension and site discovery](docs/reader-extensions.md) for backend registration,
+adaptive settling, scope limits, and Obscura integration requirements.
 
 Temporary challenge/error pages and failed browser fallbacks are not stored as normal document
 cache results. When browser rendering yields an error or shell, a usable HTTP extraction is
