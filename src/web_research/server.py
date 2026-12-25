@@ -26,7 +26,9 @@ from .readers.registry import create_renderers, renderer_names
 from .readers.router import LayeredReader, RenderMode
 from .readers.selection import compile_selector
 from .safety.urls import canonicalize_url
-from .search.searxng import SearXNGError, SearXNGSearchProvider
+from .search.base import SearchProviderError, SearchRequest
+from .search.router import SearchRouter, configured_engines
+from .search.searxng import SearXNGSearchProvider
 from .search.shared import SharedSearches
 from .search.site_map import SiteMapper
 from .storage import SQLiteStore
@@ -408,7 +410,7 @@ async def web_search(
                 'Optional single configured engine name, e.g. "mojeek"; '
                 "use a name from available_engines. "
                 "Select an alternative when it offers a useful path after weak results. "
-                "Cooldowns still apply. Omit to use the configured pool."
+                "Cooldowns still apply. Omit to use the primary pool and configured fallbacks."
             ),
         ),
     ] = None,
@@ -544,20 +546,25 @@ async def _site_map_search(settings, site, query, *, page, limit, refresh):
 async def _web_search(query, ctx, settings, *, limit, page, language, time_range, refresh, engine):
     if not query.strip():
         raise ValueError("query must not be empty")
-    configured_engines = list(
-        dict.fromkeys(
-            name.strip() for name in settings.search_healthy_engines.split(",") if name.strip()
-        )
+    engines = configured_engines(
+        settings.search_healthy_engines,
+        settings.search_reserve_engines,
+        settings.search_fallback_providers,
     )
-    if engine is not None and engine not in configured_engines:
+    if engine is not None and engine not in engines:
         raise ValueError("engine must be one configured search engine name")
-    requested_engines = configured_engines if engine is None else [engine]
+    requested_engines = (
+        [engine]
+        if engine is not None
+        else [name.strip() for name in settings.search_healthy_engines.split(",") if name.strip()]
+    )
     started = time.monotonic()
     results = []
     warnings: list[str] = []
     engine_health: dict[str, str] = {}
     engine_status = {}
     engine_health_known = False
+    available_engines: list[str] = []
     cache_hit = False
     retrieved_at = None
     outcome = "empty"
@@ -566,25 +573,44 @@ async def _web_search(query, ctx, settings, *, limit, page, language, time_range
     try:
         async with asyncio.timeout(settings.search_timeout_seconds):
             runtime = _shared_reader_runtime(settings)
-            search = SearXNGSearchProvider(
+            # Keep some of the shared deadline for the keyless route when it can run.
+            # Explicit selections and unsupported fallbacks keep the legacy primary timeout.
+            automatic_fallback = bool(
+                settings.search_fallback_providers and engine is None and page == 1 and not language
+            )
+            primary_timeout = min(20.0, settings.search_timeout_seconds)
+            if automatic_fallback:
+                primary_timeout = min(primary_timeout, settings.search_timeout_seconds * 0.6)
+            primary = SearXNGSearchProvider(
                 settings.searxng_url,
                 store=runtime.store,
                 cache_ttl_seconds=settings.search_cache_ttl_seconds,
-                timeout_seconds=min(20.0, settings.search_timeout_seconds),
+                timeout_seconds=primary_timeout,
                 user_agent=settings.user_agent,
-                healthy_engines=settings.search_healthy_engines,
+                healthy_engines=",".join(
+                    filter(None, (settings.search_healthy_engines, settings.search_reserve_engines))
+                ),
                 use_catalog=True,
+                # The composite route owns this cache entry, including fallback provenance.
+                cache_results=not (engine is None and settings.search_fallback_providers),
+            )
+            search = SearchRouter(
+                primary,
+                runtime.store,
+                primary_engines=settings.search_healthy_engines,
+                fallback_providers=settings.search_fallback_providers,
+                engine=engine,
+                cache_ttl=settings.search_cache_ttl_seconds,
+                fallback_timeout=(
+                    min(20.0, settings.search_timeout_seconds)
+                    if engine
+                    else min(5.0, settings.search_timeout_seconds / 5)
+                ),
             )
             inspected = False
-            arguments = dict(
-                limit=limit,
-                page=page,
-                language=language,
-                time_range=time_range,
-                engines=",".join(requested_engines),
-            )
+            request = SearchRequest(query.strip(), limit, page, language, time_range)
             try:
-                cached = None if refresh else search.cached_search(query.strip(), **arguments)
+                cached = None if refresh else search.cached_search(request)
                 if cached is not None:
                     results = cached
                     inspected = True
@@ -592,13 +618,11 @@ async def _web_search(query, ctx, settings, *, limit, page, language, time_range
                     async with gate:
                         inspected = True
                         # Health reads SQLite on demand; reload inventory after waiting too.
-                        search.catalog = runtime.store.get_backend_metadata(search.base_url)
+                        search.reload_catalog()
                         await ctx.report_progress(
                             progress=0.1, total=1.0, message="Searching the web"
                         )
-                        if not search.healthy_engines:
-                            raise SearXNGError("No search engines configured")
-                        results = await search.search(query.strip(), refresh=refresh, **arguments)
+                        results = await search.search(request, refresh=refresh)
                 outcome = "success" if results else "empty"
             finally:
                 if inspected:
@@ -608,19 +632,15 @@ async def _web_search(query, ctx, settings, *, limit, page, language, time_range
                     engine_health_known = True
                     cache_hit = search.last_cache_hit
                     retrieved_at = search.last_retrieved_at
+                    requested_engines = search.last_requested_engines
+                    available_engines = search.available_engines()
                 await search.close()
     except TimeoutError:
         outcome = "backend_unavailable"
         warnings.append("search_timeout: search request or queue exceeded the time budget")
-    except SearXNGError as exc:
+    except SearchProviderError as exc:
         outcome = "backend_unavailable"
         warnings.append(f"search_failed: {exc}")
-    cooling = {name.casefold() for name in engine_health}
-    available_engines = (
-        []
-        if not engine_health_known or "searxng" in cooling
-        else [name for name in configured_engines if name.casefold() not in cooling]
-    )
     # Totals cannot tell an empty query from a dead integration. Attribution says which engines
     # spoke; everything else is either waiting (engine_health) or silent (this block).
     coverage: dict[str, Any] | None = None

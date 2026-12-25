@@ -19,17 +19,16 @@ import math
 import re
 import time
 from datetime import UTC, datetime
-from email.utils import parsedate_to_datetime
 from typing import Any
 
-from ..dates import normalize_published_at
 from ..models import SearchResult
-from ..safety.urls import canonicalize_url
 from ..storage import SQLiteStore
+from .base import SearchProviderError
+from .common import parse_engine_list, parse_results, retry_after_seconds
 from .health import EngineHealth
 
 
-class SearXNGError(RuntimeError):
+class SearXNGError(SearchProviderError):
     pass
 
 
@@ -96,6 +95,7 @@ class SearXNGSearchProvider:
         user_agent: str = "LocalResearchBot/0.1",
         healthy_engines: str = "",
         use_catalog: bool = False,
+        cache_results: bool = True,
     ) -> None:
         try:
             import httpx
@@ -104,7 +104,8 @@ class SearXNGSearchProvider:
         self.base_url = base_url.rstrip("/")
         self.store = store
         self.cache_ttl_seconds = cache_ttl_seconds
-        self.healthy_engines = _parse_engine_list(healthy_engines)
+        self.cache_results = cache_results
+        self.healthy_engines = parse_engine_list(healthy_engines)
         self.last_cache_hit = False
         self.last_retrieved_at: str | None = None
         self.last_warnings: list[str] = []
@@ -125,8 +126,13 @@ class SearXNGSearchProvider:
     async def close(self) -> None:
         await self._client.aclose()
 
+    def reload_catalog(self) -> None:
+        if self.store:
+            self.catalog = self.store.get_backend_metadata(self.base_url)
+
     def engine_report(self) -> dict[str, dict]:
         names = list(dict.fromkeys([*(self.healthy_engines or self.health.records()), "searxng"]))
+        names = [name for name in names if not name.startswith("provider:")]
         report = self.health.snapshot(names)
         inventory = (self.catalog or {}).get("engines")
         for name in self.healthy_engines:
@@ -196,7 +202,7 @@ class SearXNGSearchProvider:
             # no longer have a cause anyone can reproduce.
             changed = bool(previous) and previous_id != configured
             if changed:
-                cleared = self.health.reset() if self.health else 0
+                cleared = self.health.reset(exclude_prefix="provider:")
                 cause = "backend_changed" if previous_id else "unfingerprinted_history"
                 self.last_warnings.append(
                     f"engine_health_reset:{cause}:{cleared}"
@@ -210,7 +216,7 @@ class SearXNGSearchProvider:
         inventory = (self.catalog or {}).get("engines")
         if inventory is None or not params.get("engines"):
             return
-        requested = _parse_engine_list(params["engines"])
+        requested = parse_engine_list(params["engines"])
         available = []
         for name in requested:
             entry = inventory.get(name)
@@ -302,7 +308,7 @@ class SearXNGSearchProvider:
         if "searxng" in cooling:
             raise SearXNGRateLimitedError(f"SearXNG endpoint is cooling down: {cooling['searxng']}")
         if engines:
-            requested = _parse_engine_list(engines)
+            requested = parse_engine_list(engines)
             available = [name for name in requested if name.casefold() not in cooling]
             if not available:
                 raise SearXNGChallengeError(
@@ -317,8 +323,8 @@ class SearXNGSearchProvider:
         # A failed engine must prove recovery. One engine recovery per discovery request;
         # SQLite leases prevent another process from probing that same engine concurrently.
         leases = {}
-        statuses = self.health.snapshot(["searxng", *_parse_engine_list(params.get("engines"))])
-        attempted = _parse_engine_list(params.get("engines"))
+        statuses = self.health.snapshot(["searxng", *parse_engine_list(params.get("engines"))])
+        attempted = parse_engine_list(params.get("engines"))
         recovered_engine_selected = False
         for name in ["searxng", *attempted]:
             if statuses[name]["status"] != "recovery_due":
@@ -377,7 +383,7 @@ class SearXNGSearchProvider:
                     self.health.succeeded(
                         name, counts.get(name, 0), timings.get(name), started_at=started_at
                     )
-            results = _parse_results(payload["results"], limit, set())
+            results = parse_results(payload["results"], limit, set())
             if not results and failures:
                 raise SearXNGError(
                     "SearXNG returned no results because upstream engines were unresponsive: "
@@ -391,7 +397,7 @@ class SearXNGSearchProvider:
 
         # Empty result sets are often transient when upstream engines are rate-limited or
         # challenged. Do not poison the cache with a temporary aggregate failure.
-        if self.store and results:
+        if self.store and results and self.cache_results:
             self.store.put_search(
                 cache_key,
                 results,
@@ -415,7 +421,7 @@ class SearXNGSearchProvider:
 
         status = response.status_code
         if status in (429, 503):
-            retry_after = _retry_after_seconds(response)
+            retry_after = retry_after_seconds(response)
             self._cool("searxng", f"HTTP {status}", retry_after)
             raise SearXNGRateLimitedError(
                 f"SearXNG is rate limiting this client (HTTP {status})"
@@ -461,47 +467,6 @@ class SearXNGSearchProvider:
         }
 
 
-def _parse_results(
-    raw_results: list[Any],
-    limit: int,
-    seen: set[str],
-    *,
-    start_rank: int = 1,
-) -> list[SearchResult]:
-    results: list[SearchResult] = []
-    for rank, item in enumerate(raw_results, start=start_rank):
-        if not isinstance(item, dict) or not item.get("url"):
-            continue
-        try:
-            canonical = canonicalize_url(str(item["url"]))
-        except (TypeError, ValueError):
-            continue
-        if canonical in seen:
-            continue
-        seen.add(canonical)
-        engines_value = item.get("engines") or item.get("engine") or []
-        if isinstance(engines_value, str):
-            engines = [engines_value]
-        elif isinstance(engines_value, list):
-            engines = [str(value) for value in engines_value]
-        else:
-            engines = []
-        results.append(
-            SearchResult(
-                url=str(item["url"]),
-                title=str(item.get("title") or canonical).strip(),
-                snippet=str(item.get("content") or "").strip(),
-                engines=engines,
-                published_at=_published_at(item),
-                rank=rank,
-                score=float(item.get("score") or 0.0),
-            )
-        )
-        if len(results) >= limit:
-            break
-    return results
-
-
 def _engine_timings(value: str) -> dict[str, float]:
     # SearXNG emits total_<index>_<engine>;dur=<milliseconds>, including engines
     # that executed successfully but returned zero hits. Unsupported filters have no timing.
@@ -516,34 +481,6 @@ def _engine_timings(value: str) -> dict[str, float]:
             except ValueError:
                 pass
     return timings
-
-
-def _retry_after_seconds(response: Any) -> float | None:
-    value = response.headers.get("retry-after", "").strip()
-    if not value:
-        return None
-    try:
-        seconds = float(value)
-    except ValueError:
-        try:
-            date = parsedate_to_datetime(value)
-            seconds = date.timestamp() - time.time()
-        except (ValueError, TypeError, OverflowError):
-            return None
-    return max(1.0, seconds) if math.isfinite(seconds) else None
-
-
-def _parse_engine_list(value: str | None) -> list[str]:
-    if not value:
-        return []
-    seen: set[str] = set()
-    engines: list[str] = []
-    for part in value.split(","):
-        name = part.strip()
-        if name and name.lower() not in seen:
-            seen.add(name.lower())
-            engines.append(name)
-    return engines
 
 
 def _unresponsive_engines(payload: dict[str, Any]) -> list[tuple[str, str]]:
@@ -598,13 +535,3 @@ def _normalize_time_range(value: str | None) -> str | None:
         return None
     normalized = value.strip().lower()
     return normalized if normalized in {"day", "month", "year"} else None
-
-
-def _published_at(item: dict[str, Any]) -> str | None:
-    for key in ("publishedDate", "published_at", "date"):
-        value = item.get(key)
-        if value:
-            normalized = normalize_published_at(value)
-            if normalized:
-                return normalized
-    return None

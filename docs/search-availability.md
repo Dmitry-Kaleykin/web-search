@@ -13,8 +13,10 @@ cooldowns. Refreshes and expired entries still wait for serialized dispatch; a q
 the cache and reloads persisted engine state before sending a request.
 
 For fresh discovery, the server excludes engines on cooldown or already being tested for recovery.
-It makes at most one SearXNG search request. Simultaneous identical calls within one MCP server share
-that request, including `refresh=true`. Different queries still use the bounded, serialized queue.
+It makes at most one SearXNG search request. With the isolated fallback profile, a failed or empty
+primary search can then make one request each to Exa and Firecrawl, in that order, stopping when
+results arrive. No provider is retried. Simultaneous identical calls within one MCP server share
+the entire route, including `refresh=true`. Different queries still use the bounded, serialized queue.
 Cancelling one waiter leaves other waiters running; cancelling the last stops the shared operation.
 
 The server also reads the local backend's `/config` inventory, cached for 15 minutes. It filters
@@ -68,7 +70,9 @@ take part in this search?", and an aggregate `outcome: success` is compatible wi
 only one engine answered. `engine_coverage`, also returned with `diagnostics=true`, answers that
 second question for the request that produced the response:
 
-- `requested`: the engines this search dispatched to.
+- `requested`: the primary/explicit selection plus fallback providers reached by the router;
+  cooldowns and unsupported filters may prevent actual dispatch. Unreached fallback providers
+  and unselected reserves do not appear in this list.
 - `answered`: engines observed in the result attribution of this response.
 - `silent`: requested engines neither answered nor explained by a cooldown, recovery lease or other
   `engine_status` entry. Silence with no recorded reason is what this field exists to surface.
@@ -80,11 +84,13 @@ second question for the request that produced the response:
 The field is omitted when diagnostics are not requested, and current engine evidence is deliberately
 not placed in `warnings`, because warnings belong to the retrieval record and a cache hit must
 reproduce them. `tools/check_isolation.py` prints the same report for the installed runtime and
-fails when a configured engine is missing or disabled.
+fails when a primary/requested engine is missing or disabled; unrequested missing reserve engines
+are reported as notes. A fallback success is reported as such, not as a successful SearXNG search.
 
 A wait recorded under a different backend build or a different local network policy is evidence
 about something that no longer exists, so a change in the backend fingerprint - SearXNG version,
-enabled engine table and policy revision - discards recorded waits and reports
+enabled engine table and policy revision - discards its recorded waits (not direct-provider
+quota waits) and reports
 `engine_health_reset:backend_changed:<n>` or `engine_health_reset:unfingerprinted_history:<n>`.
 The first fingerprinted inspection of a store written before fingerprints existed therefore starts
 from no evidence rather than inheriting waits it cannot explain.
@@ -93,6 +99,56 @@ The existing SQLite health table is upgraded without deleting cooldowns or histo
 Recent health records survive expiry and maintenance; records unused for 90 days may be pruned.
 Use a separate data directory for a different SearXNG backend, as caches and engine history belong
 to the configured instance.
+
+## Isolated search pools (experimental expansion)
+
+The six previous general-web engines remain the primary pool: `google cse`, `duckduckgo web`,
+`mwmbl`, `searchmysite`, `mojeek`, `crowdview`. The image now also configures the following
+explicitly selectable candidates. They are experimental and are not automatically added to every query:
+
+- General candidates: `brave`, `yep`, `fynd`, `gabanza`, `boardreader`, `yandex`.
+- Independent writers: `readerfunded` via its [public JSON API](https://readerfunded.com/api).
+  Its scope excludes most official documentation and broad web results; select it intentionally.
+- Coding and discussion: `mdn`, `github`, `stackoverflow`, `microsoft learn`, `hackernews`, `npm`,
+  `pypi`, `crates.io`, `pkg.go.dev`, `codeberg`, `huggingface`, `lobste.rs`.
+
+These IDs are selectable with the existing `engine` parameter when the pinned SearXNG inventory
+confirms they are enabled. The image build prunes incomplete reserve overrides that do not exist
+in the bundled catalog (and fails if a primary engine is missing). Reserves with missing
+integrations remain visibly excluded in the Python diagnostics. Move a
+candidate into the primary pool only after a real isolated relevance/availability check. For
+example, `web_search(query="Vue defineModel", engine="mdn", diagnostics=true)` queries only MDN.
+
+The two direct fallbacks do not require keys: [Firecrawl search](https://docs.firecrawl.dev/features/search)
+uses its JSON discovery endpoint, with date filtering; [Exa](https://exa.ai/mcp) uses only the
+anonymous stateless `web_search_exa` tool over a bounded HTTP POST. Exa's text and finite SSE
+response formats are parsed as untrusted discovery data. If a provider requires a new authentication
+header, an open-ended stream, or session negotiation, it fails rather than weakening the broker.
+Both direct providers skip explicit language filters and pages beyond page one; Exa also skips time
+filters. To try the fallback on a query written in another language, write the query in that language
+without an explicit locale filter. All calls share the original wall-clock deadline. Direct providers
+have independent persisted cooldowns and recovery leases. The selected routing plan, results and
+warnings are cached together; no primary result or partial success is replaced by a fallback.
+
+All external traffic still uses the installed native broker. Runtime queries are sent to new providers
+only when the route selects one; each external provider can see the query it receives. Neither the
+broker header policy nor Docker network configuration has changed. No private API credentials are
+introduced. The legacy host profile remains unchanged unless its reserve configuration is edited;
+keyless adapters themselves never connect directly to the internet from the host.
+
+After rebuilding the installed isolated image, run an explicit probe for each candidate (not an
+unrestricted host benchmark):
+
+```sh
+.venv/bin/python tools/check_search_engines.py
+.venv/bin/python tools/check_search_engines.py --engine firecrawl --engine exa
+.venv/bin/python tools/check_search_engines.py --engine brave --engine yep --query 'Python asyncio TaskGroup cancellation'
+```
+
+The probe reports health, attributed result counts and a few top titles/URLs. A nonzero exit means
+one or more selected engines lacked attributed results; that is not proof an index is broken.
+Compare relevance across queries and languages before promotion. It never overrides cooldowns.
+The isolated image is pinned, so a probe before rebuilding would only test the previous installation.
 
 ## Backend versions and reserve engines
 
@@ -124,3 +180,25 @@ readiness check; the persisted endpoint cooldown expired normally and recovery t
 Searchmysite and Mojeek were each retried on separate subsequent searches, reported access denial,
 and returned to cooldown. Other engines continued supplying results. These checks demonstrate
 retrieval and recovery behavior, not general answer accuracy.
+
+### Observations from the isolated probe (2026-12-22)
+
+A single explicit probe per candidate on the user's installed runtime found:
+
+| Candidate | Observed outcome |
+| --- | --- |
+| `exa` | Five results, including the official Python documentation and CPython source |
+| `readerfunded` | Five results for its specialist query; remains a specialist reserve |
+| `fynd` | One result, not relevant to the test query |
+| `boardreader` | Verified empty search |
+| `brave` | Rate limited |
+| `yep` | Access denied |
+| `gabanza` | Timeout |
+| `yandex` | Parsing error |
+| `firecrawl` | HTTP 403 |
+
+Exa is therefore the first default direct fallback; Firecrawl remains second, notably for
+requests with a time filter that Exa cannot honor. No reserve is promoted into the primary
+pool. These observations measure one query per candidate on one network, not long-term
+availability or general relevance. Explicit provider selection has a larger time budget than
+automatic fallback, so the probe does not establish automatic fallback latency.

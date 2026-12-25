@@ -155,7 +155,7 @@ class EngineHealth:
 
         self.update(engine, change)
 
-    def reset(self) -> int:
+    def reset(self, *, exclude_prefix: str | None = None) -> int:
         """Forget observed waits, because the thing that produced them has changed.
 
         Engine health is evidence about a specific backend build, engine set and network policy.
@@ -163,10 +163,15 @@ class EngineHealth:
         would keep an engine absent for a fault nobody can now reproduce.
         """
         if not self.store:
-            count = len(self.local)
-            self.local.clear()
-            return count
-        return self.store.clear_engine_health()
+            names = [
+                name
+                for name in self.local
+                if not exclude_prefix or not name.startswith(exclude_prefix)
+            ]
+            for name in names:
+                del self.local[name]
+            return len(names)
+        return self.store.clear_engine_health(exclude_prefix=exclude_prefix)
 
     def claim(self, engine: str, seconds: float) -> str | None:
         """Only one process can test a recovering engine at a time; leases expire after crashes."""

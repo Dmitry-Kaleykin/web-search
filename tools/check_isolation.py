@@ -57,9 +57,20 @@ def report_engine_coverage(search: dict) -> None:
         )
     if coverage.get("attribution") == "absent":
         print("  NOTE the backend gave no per-engine attribution for these results", flush=True)
+    requested = set(coverage.get("requested", []))
     broken = sorted(
-        name for name, entry in status.items() if entry.get("status") in {"missing", "disabled"}
+        name
+        for name, entry in status.items()
+        if entry.get("status") in {"missing", "disabled"}
+        and (entry.get("pool") != "reserve" or name in requested)
     )
+    missing_reserves = sorted(
+        name
+        for name, entry in status.items()
+        if entry.get("pool") == "reserve" and entry.get("status") in {"missing", "disabled"}
+    )
+    if missing_reserves:
+        print("  NOTE unavailable reserve engines: " + ", ".join(missing_reserves), flush=True)
     require(
         not broken,
         "Configured search engines are not enabled in the SearXNG backend: " + ", ".join(broken),
@@ -239,7 +250,14 @@ async def check_mcp() -> None:
             )
         )
         search_ready(search)
-        print("PASS real SearXNG search through native broker", flush=True)
+        fallback = next(
+            (w for w in search.get("warnings", []) if w.startswith("search_fallback_used:")), None
+        )
+        if fallback:
+            print("PASS isolated search through native broker (" + fallback + ")", flush=True)
+            print("WARN primary SearXNG pool did not return results", flush=True)
+        else:
+            print("PASS real SearXNG search through native broker", flush=True)
         report_engine_coverage(search)
 
 

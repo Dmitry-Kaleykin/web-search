@@ -13,8 +13,9 @@ import httpx
 import pytest
 
 from web_research.config import Settings
+from web_research.search.common import retry_after_seconds as _retry_after_seconds
 from web_research.search.health import EngineHealth
-from web_research.search.searxng import SearXNGSearchProvider, _retry_after_seconds
+from web_research.search.searxng import SearXNGSearchProvider
 from web_research.server import close_reader_runtimes, web_search
 from web_research.storage import SQLiteStore
 

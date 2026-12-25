@@ -7,6 +7,25 @@ use_default_settings:
       - searchmysite
       - mojeek
       - crowdview
+      - brave
+      - yep
+      - fynd
+      - gabanza
+      - boardreader
+      - readerfunded
+      - yandex
+      - mdn
+      - github
+      - stackoverflow
+      - microsoft learn
+      - hackernews
+      - npm
+      - pypi
+      - crates.io
+      - pkg.go.dev
+      - codeberg
+      - huggingface
+      - lobste.rs
 
 general:
   instance_name: Isolated Web Search
@@ -40,3 +59,71 @@ engines:
     disabled: false
   - name: crowdview
     disabled: false
+
+  # Selectable reserves; the Python router does not fan out ordinary queries to these.
+  - name: brave
+    disabled: false
+    inactive: false
+  - name: yep
+    disabled: false
+    inactive: false
+  - name: fynd
+    disabled: false
+    inactive: false
+  - name: gabanza
+    disabled: false
+    inactive: false
+  - name: boardreader
+    disabled: false
+    inactive: false
+  # Use the documented public JSON API even on pinned builds predating its native module.
+  - name: readerfunded
+    engine: json_engine
+    shortcut: rfd
+    categories: [general, web]
+    search_url: https://readerfunded.com/api/search?q={query}
+    results_query: results
+    url_query: url
+    title_query: title
+    content_query: snippet
+    disabled: false
+    inactive: false
+  - name: yandex
+    disabled: false
+    inactive: false
+  - name: mdn
+    disabled: false
+    inactive: false
+  - name: github
+    disabled: false
+    inactive: false
+  - name: stackoverflow
+    disabled: false
+    inactive: false
+  - name: microsoft learn
+    disabled: false
+    inactive: false
+  - name: hackernews
+    disabled: false
+    inactive: false
+  - name: npm
+    disabled: false
+    inactive: false
+  - name: pypi
+    disabled: false
+    inactive: false
+  - name: crates.io
+    disabled: false
+    inactive: false
+  - name: pkg.go.dev
+    disabled: false
+    inactive: false
+  - name: codeberg
+    disabled: false
+    inactive: false
+  - name: huggingface
+    disabled: false
+    inactive: false
+  - name: lobste.rs
+    disabled: false
+    inactive: false

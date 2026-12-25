@@ -19,6 +19,7 @@ class CachedSearch:
     results: list[SearchResult]
     retrieved_at: str | None
     warnings: list[str]
+    requested_engines: list[str] | None = None
 
 
 class SQLiteStore:
@@ -140,8 +141,8 @@ class SQLiteStore:
             )
             return record
 
-    def clear_engine_health(self) -> int:
-        """Forget every observed engine wait. Returns how many records were dropped.
+    def clear_engine_health(self, *, exclude_prefix: str | None = None) -> int:
+        """Forget observed engine waits, optionally preserving a provider namespace.
 
         One table holds both the cooldown waits and the recovery-probe state, so this single
         delete is what makes the cooldown API and the health API agree again after a policy or
@@ -149,9 +150,12 @@ class SQLiteStore:
         """
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
-            rows = self._connection.execute("SELECT COUNT(*) FROM engine_health").fetchone()[0]
-            self._connection.execute("DELETE FROM engine_health")
-            return int(rows)
+            if exclude_prefix:
+                return self._connection.execute(
+                    "DELETE FROM engine_health WHERE substr(engine, 1, ?) != ?",
+                    (len(exclude_prefix), exclude_prefix),
+                ).rowcount
+            return self._connection.execute("DELETE FROM engine_health").rowcount
 
     def put_backend_metadata(self, url: str, payload: dict) -> None:
         with self._lock, self._connection:
@@ -229,6 +233,7 @@ class SQLiteStore:
             [SearchResult(**item) for item in payload["results"]],
             payload["retrieved_at"],
             payload["warnings"],
+            payload.get("requested_engines"),
         )
 
     def put_search(
@@ -238,12 +243,14 @@ class SQLiteStore:
         *,
         retrieved_at: str | None = None,
         warnings: list[str] | None = None,
+        requested_engines: list[str] | None = None,
     ) -> None:
         payload = json.dumps(
             {
                 "results": [_object_dict(item) for item in results],
                 "retrieved_at": retrieved_at or datetime.now(UTC).isoformat(),
                 "warnings": warnings or [],
+                "requested_engines": requested_engines,
             },
             ensure_ascii=False,
         )

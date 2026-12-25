@@ -7,11 +7,11 @@ from pathlib import Path
 
 import httpx
 
+from web_research.search.common import published_at as _published_at
 from web_research.search.searxng import (
     SearXNGChallengeError,
     SearXNGError,
     SearXNGSearchProvider,
-    _published_at,
 )
 from web_research.storage import SQLiteStore
 

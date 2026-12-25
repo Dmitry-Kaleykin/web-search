@@ -78,6 +78,8 @@ class Settings:
     read_url_max_links: int = 100
     search_timeout_seconds: float = 30.0
     search_healthy_engines: str = "google cse,duckduckgo web,mwmbl,searchmysite,mojeek,crowdview"
+    search_reserve_engines: str = ""
+    search_fallback_providers: str = ""
 
     @classmethod
     def from_env(cls, *, env_file: Path | None = None) -> Settings:
@@ -135,6 +137,10 @@ class Settings:
                 environment,
                 "WEB_SEARCH_SEARCH_HEALTHY_ENGINES",
                 "google cse,duckduckgo web,mwmbl,searchmysite,mojeek,crowdview",
+            ),
+            search_reserve_engines=_string_env(environment, "WEB_SEARCH_SEARCH_RESERVE_ENGINES"),
+            search_fallback_providers=_string_env(
+                environment, "WEB_SEARCH_SEARCH_FALLBACK_PROVIDERS"
             ),
         )
 

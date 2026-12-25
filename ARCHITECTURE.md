@@ -13,7 +13,9 @@ Calling model
   |-- web_search(query, language, time_range, page, limit, refresh, engine)
   |      |-- bounded dispatch queue
   |      |-- SQLite search cache and persisted engine cooldowns
-  |      |-- one SearXNG request, pinned to available configured engines
+  |      |-- provider router
+  |      |     |-- one SearXNG request, pinned to primary or explicitly selected engine
+  |      |     `-- empty/unavailable only: Exa -> Firecrawl through native broker
   |      `-- ranked search results and retrieval diagnostics
   |
   |-- read_url(selected URL, ...)
@@ -45,12 +47,18 @@ or external storage and respects other system instructions.
 `web_search` has a configurable 30-second default deadline covering dispatch queue and upstream
 request time. Cache lookup precedes the dispatch gate; valid hits return without waiting for another
 query or reading the backend inventory. Fresh dispatches remain serialized and reload persisted
-health/inventory after waiting; the provider rechecks the cache under the gate. It has no internal
-retry or diversity-widening loop and uses an explicit general-web
-engine pool. The explicit site_map mode instead performs bounded same-origin metadata and
-seed-page discovery through the HTTP reader; it neither queries SearXNG nor crawls candidates. It returns cached results or performs one request, without diversity widening or page reads.
-The caller may choose one engine from that pool with `engine`. The selection is part of
-cache identity; selection cannot bypass cooldowns or introduce unconfigured engines.
+health/inventory after waiting; the router rechecks the cache under the gate. The primary pool is
+an explicit general-web engine list. An opt-in reserve pool is selectable by `engine`, but not
+queried by default. A route may fall back on keyless providers only if the primary search fails or
+is empty; no provider is retried and partial results are not discarded. The router and registry
+separate endpoint-specific request/response parsing from cooldowns, caching and result attribution.
+The direct endpoints use `BrokerTransport` exclusively, even outside the worker (no direct host
+fallback). Their health keys are scoped to the endpoint and network policy independently of
+SearXNG's catalog fingerprint. The explicit site_map mode instead performs bounded same-origin
+metadata and seed-page discovery through the HTTP reader; it neither queries SearXNG nor crawls
+candidates. The caller may choose one configured engine or direct provider with `engine`. Explicit
+selection disables routing fallback, is part of cache identity, and cannot bypass cooldowns or
+introduce unconfigured engines.
 Identical concurrent calls share one operation, including refreshes. Cancellation of the last waiter
 propagates and closes the HTTP client. Successful empty searches are distinguished
 from backend failures; partial upstream failures preserve returned results and diagnostics.

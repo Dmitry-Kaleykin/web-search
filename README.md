@@ -106,7 +106,9 @@ Existing process environment variables override `.env`. Neither a model ID nor A
 |---|---|---|
 | `WEB_SEARCH_SEARXNG_URL` | `http://127.0.0.1:8080` | SearXNG JSON endpoint |
 | `WEB_SEARCH_SEARCH_TIMEOUT_SECONDS` | `30` | Search wall-clock budget, including queue time |
-| `WEB_SEARCH_SEARCH_HEALTHY_ENGINES` | See example | Explicit general-web engine pool; cooled engines are excluded |
+| `WEB_SEARCH_SEARCH_HEALTHY_ENGINES` | See example | Explicit primary general-web engine pool; cooled engines are excluded |
+| `WEB_SEARCH_SEARCH_RESERVE_ENGINES` | Empty (isolated image configures reserves) | Selectable experimental and specialist SearXNG engines |
+| `WEB_SEARCH_SEARCH_FALLBACK_PROVIDERS` | Empty (isolated image: `exa,firecrawl`) | Ordered keyless fallbacks, using the native broker only |
 | `WEB_SEARCH_SEARCH_CACHE_TTL_SECONDS` | `900` | Search cache lifetime |
 | `WEB_SEARCH_DOCUMENT_CACHE_TTL_SECONDS` | `21600` | Document cache lifetime |
 | `WEB_SEARCH_ENABLE_CRAWL4AI` | `true` | Enable the Chromium renderer |
@@ -123,15 +125,19 @@ Existing process environment variables override `.env`. Neither a model ID nor A
 
 Fresh search dispatch is serialized and reloads persisted health before each request. Valid cached
 searches bypass that queue, with original warnings and current cooldowns retained. Identical concurrent
-searches share one operation, including refreshes. A call makes at most one SearXNG search request: it does not retry, expand queries, or re-query for engine diversity.
-SearXNG itself may contact multiple engines. The configured general-web engine pool is pinned on
-every request, minus blocked engines and those excluded by the backend inventory. Update that pool
-to match your instance. The calling model can choose another query or try later after inspecting
-the result diagnostics.
+searches share one operation, including refreshes. A call makes at most one SearXNG search request.
+The configured primary engine pool is pinned on that request, minus blocked engines and those
+excluded by the backend inventory. If it produces no usable results, the isolated runtime attempts
+keyless Exa and then Firecrawl, stopping at the first successful result set within the same deadline.
+There is no retry against a provider, query expansion, or fallback after partial success. An explicit
+`engine` selects only that engine (including reserves and keyless providers), never another provider.
+The keyless providers do not implement pagination or explicit language filters; Firecrawl supports
+the upstream time filter, Exa does not. Unsupported filters are reported rather than removed.
+See [search availability](docs/search-availability.md) for the candidate inventory and probe command.
 
 Rate limits, challenges, and transport failures are reported explicitly. Results that survive other
-engines failing are retained with warnings. When all configured engines or the endpoint are cooling
-down, uncached calls return `backend_unavailable` without dispatching a request. A valid cached result
+engines failing are retained with warnings. When all eligible providers are cooling down or fail,
+uncached calls report `backend_unavailable` unless a provider successfully returned an empty set. A valid cached result
 can still be returned during a cooldown. `engine_health` reports reasons and remaining cooldown time.
 
 The time filter is an upstream hint: the server does not infer a 30-day window, discard undated
@@ -199,7 +205,7 @@ server does not decide that a question has been answered just because results we
   Availability is not a guarantee of useful results.
   When an alternate index offers a promising route after weak results, pass one name from
   `available_engines` as `engine`.
-  The selection is validated, uses a separate cache entry, and respects cooldowns and one dispatch.
+  The selection is validated, uses a separate cache entry, and respects cooldowns without fallback.
 - `guidance`: short actionable suggestions for empty searches or access failures; omitted on success.
 - `cache_hit` and `retrieved_at`: cache status and original retrieval time. A cache hit preserves
   `retrieved_at`; this is the fetch time, distinct from source publication dates.
@@ -207,7 +213,8 @@ server does not decide that a question has been answered just because results we
   and an explicit warning; `refresh=true` replaces them with a fresh retrieval.
 
 Set `diagnostics=true` to additionally return `engine_status` (observations and recovery estimates),
-`requested_engines`, `elapsed_ms`, and `responded_at`. This changes presentation only: concurrent
+`requested_engines`, `elapsed_ms`, and `responded_at`. The engine report also identifies primary,
+reserve and fallback pools. This changes presentation only: concurrent
 compact/detailed calls still share retrieval, caches and cooldowns. Clients should allow absent
 optional fields. Read outputs also omit empty `links`, `visual_pages`, `available_actions`, and
 `guidance`, plus false `links_included`; page status, warnings and continuation metadata remain.
